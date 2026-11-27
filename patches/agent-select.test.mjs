@@ -1,12 +1,16 @@
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const source = process.env.UNDER_TEST ?? new URL("../claude/dist/agentd.mjs", import.meta.url).pathname;
-const exported = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "codie-test-")), "agentd.mjs");
-fs.writeFileSync(exported, fs.readFileSync(source, "utf8").replace(/^await runAgentd\(\);$/m, "export { askRequest, Router, Dispatcher, AGENT_TOOLS };"));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codie-test-"));
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const exported = path.join(dir, "agentd.mjs");
+const original = fs.readFileSync(source, "utf8");
+assert.equal((original.match(/^await runAgentd\(\);$/gm) ?? []).length, 1, "one daemon entry required");
+fs.writeFileSync(exported, original.replace(/^await runAgentd\(\);$/m, "export { askRequest, Router, Dispatcher, AGENT_TOOLS };"));
 const { askRequest, Router, Dispatcher, AGENT_TOOLS } = await import(exported);
 
 test("ask_agent exposes agent enum", () => {

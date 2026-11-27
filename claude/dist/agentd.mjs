@@ -7595,7 +7595,7 @@ var lsofOut = (args) => new Promise((resolve, reject) => {
 });
 
 // ../codie_host/src/agentd/daemon/version.mjs
-var AGENTD_VERSION = 1048;
+var AGENTD_VERSION = 1049;
 
 // ../codie_host/src/agentd/daemon/router.mjs
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -8892,6 +8892,9 @@ function send2(res, status, json) {
   const data = JSON.stringify(json);
   res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(data) });
   res.end(data);
+}
+function requestDiagnosticsRoutes(host) {
+  return { "GET /diagnostics/requests": () => host.requestDiagnostics() };
 }
 function createIpcServer({ token: token2, routes, resolveClient = () => void 0, maxBytes = 1 << 20 }) {
   const table = Object.entries(routes).map(([k, h]) => compile(k, h));
@@ -10288,7 +10291,7 @@ var ASK_RESULT = {
 var AGENT_TOOLS = validateTools([
   {
     name: "ask_agent",
-    version: "v8",
+    version: "v9",
     risk: "reversible",
     idempotent: false,
     confirmation_required: false,
@@ -10304,11 +10307,11 @@ var AGENT_TOOLS = validateTools([
           enum: ["auto", "idle", "continue", "session"],
           description: 'auto (default): an independent task. idle: the user requires an idle session; rejected when none is idle. continue: an unnamed follow-up such as "continue the previous task". session: the user named a session or project (give target).'
         },
-        target: { type: "string", description: "Only with mode session: the exact session or project the user named. Never invent one." },
+        target: { type: "string", description: "Only with mode session: the exact session or project the user named. Never put the agent name (codex/claude) or an output/save directory here; use agent to select the agent and prompt to specify the save location. Omit target for auto, idle and continue. Example: only if the user explicitly chose Codex, an unnamed follow-up uses agent codex, mode continue, and no target. Correct rejected arguments and retry; do not claim delivery until accepted. Never invent a session." },
         agent: {
           type: "string",
           enum: ["any", "claude", "codex"],
-          description: 'any (default): whichever agent is available. claude / codex: only when the user explicitly names that agent ("with Claude", "Claudeで", "クロードで", "with Codex", "Codexで", "コーデックスで"). Never guess from the task content. claude works only with mode auto.'
+          description: 'any (default): whichever agent is available. claude / codex: only when the user explicitly names that agent ("with Claude", "Claudeで", "クロードで", "with Codex", "Codexで", "コーデックスで"). Never guess from the task content. claude works only with mode auto. Preserve the agent explicitly selected by the user when correcting arguments; do not switch agents to resolve a target error.'
         }
       },
       required: ["prompt"],
@@ -10333,6 +10336,15 @@ var AGENT_TOOLS = validateTools([
     }
   }
 ]);
+// Keep request text and target paths out of diagnostic logs.
+function requestRoutingLog(args) {
+  const value = (v, allowed, fallback) => v == null ? fallback : allowed.includes(v) ? v : "invalid:" + typeof v;
+  return JSON.stringify({
+    agent: value(args?.agent, ["any", "claude", "codex"], "any"),
+    mode: value(args?.mode, ["auto", "idle", "continue", "session"], "auto"),
+    hasTarget: typeof args?.target === "string" && !!args.target.trim()
+  });
+}
 function askRequest(args) {
   const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
   if (!prompt) return { error: "The task prompt must not be empty." };
@@ -10342,7 +10354,7 @@ function askRequest(args) {
   if (!["any", "claude", "codex"].includes(agent)) return { error: "agent must be any, claude or codex." };
   if (agent === "claude" && mode !== "auto") return { error: "Session routing works only with Codex. Use mode auto for Claude." };
   if (mode === "session" && !target) return { error: "Specify the session or project to continue." };
-  if (mode !== "session" && target) return { error: "Only session routing may specify a target session." };
+  if (mode !== "session" && target) return { error: "Only mode session may specify target. Remove target while preserving the intended agent and mode; put any save location in prompt. Correct the arguments and retry." };
   const via = agent === "any" ? {} : { agent };
   if (mode === "auto") return { text: prompt, ...via };
   return { text: prompt, ...via, routing: { mode, ...mode === "session" ? { target } : {} } };
@@ -10374,6 +10386,20 @@ var AgentsHost = class _AgentsHost {
     this.verbatimAt = /* @__PURE__ */ new Map();
     this.turns = /* @__PURE__ */ new Map();
     this.voices = /* @__PURE__ */ new Map();
+    this.#diagnosticsStartedAt = this.now();
+  }
+  // Bounded, process-local metadata only; snapshots cannot mutate the buffer.
+  #requestEvents = [];
+  #diagnosticsStartedAt;
+  recordRequest(stage, call, { taskId, reason } = {}) {
+    const id = (v) => typeof v === "string" ? v.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 128) : null;
+    this.#requestEvents.push({ at: this.now(), stage, invocationId: id(call.invocation_id),
+      taskId: id(taskId), ...JSON.parse(requestRoutingLog(call.arguments)), ...(reason ? { reason } : {}) });
+    if (this.#requestEvents.length > 100) this.#requestEvents.shift();
+  }
+  requestDiagnostics() {
+    return { startedAt: this.#diagnosticsStartedAt, capacity: 100,
+      events: this.#requestEvents.map((event) => ({ ...event })) };
   }
   static serves(record) {
     return !!record?.credentialId;
@@ -10441,21 +10467,30 @@ var AgentsHost = class _AgentsHost {
         link.sendResult(call2.invocation_id, { status: "failed", code: "UNKNOWN_TOOL", message: call2.name, data: {} });
         return;
       }
+      const routingLog = requestRoutingLog(call2.arguments);
+      this.recordRequest("received", call2);
+      this.log("[agents] ask_agent received", call2.invocation_id, routingLog);
       const turnKey = call2.turn_id ? `${deviceId}/${call2.turn_id}` : null;
       this.#pruneTurns();
       const same = turnKey && this.turns.get(turnKey);
       if (same) {
+        this.recordRequest("duplicate", call2, { taskId: same.taskId });
+        this.log("[agents] ask_agent duplicate", call2.invocation_id, "task", same.taskId);
         reply(same.data ?? { status: "accepted", task_id: same.taskId, message: CALL_ONCE });
         return;
       }
       const request = askRequest(call2.arguments);
       if (request.error) {
+        this.recordRequest("rejected", call2, { reason: "invalid_arguments" });
+        this.log("[agents] ask_agent rejected", call2.invocation_id, routingLog, request.error);
         reply({ status: "rejected", message: request.error });
         return;
       }
       const refusal = this.refuse(record);
       const task = refusal ? null : this.tasks.begin(deviceId, call2.invocation_id);
       if (!task) {
+        this.recordRequest("rejected", call2, { reason: refusal ? "unavailable" : "busy" });
+        this.log("[agents] ask_agent rejected", call2.invocation_id, routingLog, refusal || "previous task still waiting");
         reply({ status: "rejected", message: refusal || "The previous task is still running. Please try again later." });
         return;
       }
@@ -10464,6 +10499,8 @@ var AgentsHost = class _AgentsHost {
       timer.unref?.();
       this.calls.set(task.taskId, { link, invocationId: call2.invocation_id, timer, turnKey });
       if (turnKey) this.turns.set(turnKey, { taskId: task.taskId, data: null, at: this.now() });
+      this.recordRequest("dispatch", call2, { taskId: task.taskId });
+      this.log("[agents] ask_agent dispatch", call2.invocation_id, "task", task.taskId, routingLog);
       this.onMessage({ taskId: task.taskId, deviceId, deviceName: record.name, ...request });
       this.onChange();
     } catch (e) {
@@ -10869,6 +10906,7 @@ async function startAgentd({
     return s;
   };
   const routes = {
+    ...requestDiagnosticsRoutes(link),
     "GET /status": () => ({
       version,
       pid: process.pid,
