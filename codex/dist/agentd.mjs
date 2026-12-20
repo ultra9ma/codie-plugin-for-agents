@@ -7594,7 +7594,7 @@ var lsofOut = (args) => new Promise((resolve, reject) => {
 });
 
 // ../codie_host/src/agentd/daemon/version.mjs
-var AGENTD_VERSION = 1049;
+var AGENTD_VERSION = 1050;
 
 // ../codie_host/src/agentd/daemon/router.mjs
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -8479,7 +8479,9 @@ var Reminders = class {
   atTurnEnd(message, ctx, mark2) {
     if (this.mode() !== "every_turn" && !endsWithQuestion(message)) return;
     if (this.now() - this.lastSpokenAt < TURN_END_DEDUP_MS) return;
-    this.remind(ctx, TURN_END_DEDUP_MS, { mark: mark2 });
+    const summary = this.detail() === "full" && typeof message === "string" ? toSpokenSummary(message) : FALLBACK;
+    const spoken = summary === FALLBACK ? void 0 : summary;
+    this.remind(ctx, TURN_END_DEDUP_MS, { message: spoken, verbatim: false, mark: mark2 });
   }
   // Body posted by the Notification hook: Claude is waiting for permission
   // or has sat idle on a question. Payloads without a type (older Claude
