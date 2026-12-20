@@ -9,6 +9,7 @@ The bundled upstream sources are unavailable. Keep both plugin bundles in sync u
 node patches/agent-select.mjs /path/to/upstream-copy
 node patches/request-diagnostics.mjs /path/to/upstream-copy
 node patches/diagnostic-endpoint.mjs /path/to/upstream-copy
+node patches/turn-end-voice.mjs /path/to/upstream-copy
 node --test patches/*.test.mjs
 UNDER_TEST=codex/dist/agentd.mjs node --test patches/agent-select.test.mjs
 ```
@@ -54,3 +55,9 @@ The helper reads the token internally from `~/.codie/agentd.json` (or `CODIE_HOM
 The response includes `startedAt`, `capacity: 100` and the last 100 event records, oldest first. Each record has an epoch-millisecond timestamp, stage, bounded invocation/task IDs, agent/mode and hasTarget. Rejections include a reason code: invalid_arguments, unavailable or busy. No prompt or target text is retained. The buffer resets on daemon restart and reads do not consume it. `dispatch` indicates routing began, not successful delivery or file creation. Requests absent from the bounded history cannot be assumed never received, especially after eviction/restart. Existing delivery/error logs remain necessary to confirm the later outcome.
 
 The endpoint patch rejects repeat application before writing any bundle. A v1049 version number alone does not confirm endpoint activation; use the helper to check. An isolated received event can also indicate an exception inside the handler: consult agentd.log, not just this buffer.
+
+## Turn-end voice
+
+Apply `node patches/turn-end-voice.mjs /path/to/upstream-copy` after the diagnostic endpoint patch. This raises both daemon and launcher bundles to v1050 and both plugin versions to 0.10.11-agent.3.
+
+With full detail, eligible turn-end reminders speak up to 200 characters of the Markdown-cleaned reply. Brief reminders and replies with no speakable text use the localized fixed reminder. The summary is sent through `tts/utterances` (not `agent/results`), so it is spoken after the device is idle but is not recorded in the Codie chat history and does not grow the conversation model's input. Existing notification mode and duplicate suppression still apply.
